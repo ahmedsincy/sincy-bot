@@ -410,7 +410,7 @@ def do_action(chat_id, action):
             else:
                 for o in outs:
                     send_file(chat_id, o, "جزء %s" % os.path.basename(o))
-            buffer_clear(chat_id)
+            say(chat_id, "المصدر لسه في الطابور لو عايز تعمل حاجة تانية بيه.", keyboard(chat_id))
             return
         if action == "toimg":
             outs = pdf_to_images(src, work)
@@ -419,7 +419,7 @@ def do_action(chat_id, action):
                 send_file(chat_id, out, "صور · %d صفحة" % len(outs))
             else:
                 send_file(chat_id, outs[0], "صفحة 1")
-            buffer_clear(chat_id)
+            say(chat_id, "المصدر لسه في الطابور لو عايز تعمل حاجة تانية بيه.", keyboard(chat_id))
             return
         say(chat_id, "مش فاهم الطلب.")
     except Exception as e:  # noqa: BLE001
@@ -543,7 +543,7 @@ def set_webhook():
 
 
 def serve():
-    """Webhook receiver: Telegram POSTs each update; we ack fast and work in a thread."""
+    """Webhook receiver: Telegram POSTs each update; ack fast, work in a thread."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     port = int(os.environ.get("PORT", "8080"))
