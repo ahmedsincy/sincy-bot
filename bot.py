@@ -4,7 +4,7 @@
 Telegram helper bot: video download + document tools.
 
 Video:   send a link (Instagram Reel / TikTok / YouTube / Facebook / X ...) -> mp4, best quality
-         that fits Telegram's bot upload limit.
+         that fits Telegram's bot upload limit. TikTok comes back without the watermark.
 Files:   send photos -> one A4 PDF in the order they arrived
          send 2+ PDFs -> merged PDF
          send a PDF   -> split into parts, or rendered to images (zip if more than one)
@@ -37,6 +37,13 @@ WEBHOOK_PATH = os.environ.get("WEBHOOK_PATH", "").strip().strip("/")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
+# TikTok serves yt-dlp's default user-agent a JS challenge page with no formats
+# in it; a desktop browser UA gets the plain page. Its watermarked streams are
+# published as "download" / "download_addr" next to the clean ones.
+UA = os.environ.get("YTDLP_UA",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+WATERMARKED_IDS = {"download", "download_addr"}
 A4 = (1240, 1754)  # exactly A4 at 150 dpi (595.2 x 841.9 pt)
 MARGIN = 48  # px at 150 dpi (~8 mm) kept around every image
 
@@ -45,6 +52,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 HELP = (
     "أنا بوت أحمد. ابعتلي:\n"
     "• لينك فيديو (إنستجرام، تيك توك، يوتيوب، فيسبوك، إكس) → أرجّعلك mp4 بأعلى جودة\n"
+    "  تيك توك بيرجع من غير العلامة المائية\n"
     "• صور (شيتات/ورق) → أعملك منهم PDF واحد A4 بالترتيب\n"
     "• أكتر من PDF → أدمجهم ملف واحد\n"
     "• PDF واحد → أقسّمه أجزاء، أو أحوّله صور\n"
@@ -140,9 +148,37 @@ def classify(stderr):
     return "generic"
 
 
+def is_tiktok(url):
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return False
+    return host == "tiktok.com" or host.endswith(".tiktok.com")
+
+
+def ytdlp(url, *args):
+    """yt-dlp argv for one URL.
+
+    TikTok answers yt-dlp's default user-agent with a JS challenge page that has
+    no formats in it, so it gets a desktop browser UA. Every other site keeps
+    the default, which is what already works for Instagram.
+    """
+    cmd = ["yt-dlp", "--no-warnings", "--no-playlist"]
+    if is_tiktok(url):
+        cmd += ["--user-agent", UA]
+    return cmd + list(args) + [url]
+
+
+def is_watermarked(f):
+    """TikTok publishes the same video twice: a clean stream and a watermarked
+    one ('download' / 'download_addr'). Only clean ones may ever be picked."""
+    fid = str(f.get("format_id") or "").lower()
+    note = str(f.get("format_note") or "").lower()
+    return "watermark" in note or fid in WATERMARKED_IDS
+
+
 def probe(url):
-    p = subprocess.run(["yt-dlp", "--no-warnings", "--no-playlist", "-J", url],
-                       capture_output=True, text=True, timeout=180)
+    p = subprocess.run(ytdlp(url, "-J"), capture_output=True, text=True, timeout=180)
     if p.returncode != 0:
         raise DL(classify(p.stderr), p.stderr.strip().splitlines()[-1][:300] if p.stderr.strip() else "")
     return json.loads(p.stdout)
@@ -150,7 +186,8 @@ def probe(url):
 
 def pick(info, max_bytes):
     duration = float(info.get("duration") or 0)
-    formats = [f for f in (info.get("formats") or []) if f.get("vcodec") not in (None, "none")]
+    formats = [f for f in (info.get("formats") or [])
+               if f.get("vcodec") not in (None, "none") and not is_watermarked(f)]
 
     def est(f):
         size = f.get("filesize") or f.get("filesize_approx")
@@ -159,6 +196,27 @@ def pick(info, max_bytes):
         if duration and f.get("tbr"):
             return float(f["tbr"]) * 1000 / 8 * duration
         return None
+
+    def codec_rank(f):
+        # h264 plays on every client; h265 only where the client supports it.
+        return 0 if str(f.get("vcodec") or "").startswith(("avc", "h264")) else 1
+
+    # Prefer a single file that already carries its own audio. TikTok and
+    # Instagram publish those, and TikTok also offers a separate music track
+    # that must not be merged into the video.
+    single = [f for f in formats if f.get("height") and f.get("acodec") not in (None, "none")]
+    if single:
+        ranked = sorted(single, key=lambda f: (-int(f["height"]), codec_rank(f), -(f.get("tbr") or 0)))
+        best = int(ranked[0]["height"])
+        for f in ranked:
+            size = est(f)
+            if size and size > max_bytes:
+                continue
+            note = ""
+            if int(f["height"]) < best:
+                note = "أعلى جودة (%dp) أكبر من حد تليجرام، فبعتّلك %dp" % (best, int(f["height"]))
+            return (f["format_id"], int(f["height"]), note)
+        raise DL("toolarge")
 
     best_overall = info.get("height") or (max([f.get("height") or 0 for f in formats]) if formats else 0)
     heights = sorted({int(f.get("height")) for f in formats if f.get("height")}, reverse=True)
@@ -174,12 +232,33 @@ def pick(info, max_bytes):
     raise DL("toolarge")
 
 
+def probe_media(path):
+    """Real width/height/duration of the file we are about to send."""
+    try:
+        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                             "-show_entries", "stream=width,height",
+                             "-show_entries", "format=duration", "-of", "json", path],
+                            capture_output=True, text=True, timeout=60)
+        data = json.loads(pr.stdout or "{}")
+        st = (data.get("streams") or [{}])[0]
+        return (st.get("width"), st.get("height"),
+                int(float((data.get("format") or {}).get("duration") or 0)))
+    except Exception:  # noqa: BLE001
+        return (None, None, 0)
+
+
 def download_video(url, max_bytes, workdir):
     info = probe(url)
     selector, height, note = pick(info, max_bytes)
-    p = subprocess.run(["yt-dlp", "--no-warnings", "--no-playlist", "-f", selector,
-                        "--merge-output-format", "mp4", "-o", os.path.join(workdir, "video.%(ext)s"), url],
+    out = os.path.join(workdir, "video.%(ext)s")
+    p = subprocess.run(ytdlp(url, "-f", selector, "--merge-output-format", "mp4", "-o", out),
                        capture_output=True, text=True, timeout=900)
+    if p.returncode != 0 and classify(p.stderr) == "generic":
+        # TikTok sometimes advertises a high-bitrate stream that then 404s.
+        # Retry once on the best clean stream before giving up.
+        p = subprocess.run(ytdlp(url, "-f", "b[format_id!*=download]/b",
+                                 "--merge-output-format", "mp4", "-o", out),
+                           capture_output=True, text=True, timeout=900)
     if p.returncode != 0:
         raise DL(classify(p.stderr), p.stderr.strip().splitlines()[-1][:300] if p.stderr.strip() else "")
     path = os.path.join(workdir, "video.mp4")
@@ -191,16 +270,9 @@ def download_video(url, max_bytes, workdir):
     size = os.path.getsize(path)
     if size > max_bytes:
         raise DL("toolarge")
-    dur = int(float(info.get("duration") or 0))
-    if not dur:
-        try:
-            pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                 "-of", "default=nw=1:nk=1", path], capture_output=True, text=True, timeout=60)
-            dur = int(float(pr.stdout.strip() or 0))
-        except Exception:
-            dur = 0
-    return {"path": path, "size": size, "height": info.get("height") or height,
-            "width": info.get("width"), "duration": dur, "note": note}
+    width, px_h, dur = probe_media(path)
+    return {"path": path, "size": size, "height": px_h or info.get("height") or height,
+            "width": width or info.get("width"), "duration": dur, "note": note}
 
 
 def handle_video(chat_id, url):
